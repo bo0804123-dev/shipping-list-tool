@@ -450,6 +450,18 @@ function splitPastedBlocks(text, source) {
     }
     return [text.trim()].filter(Boolean);
   }
+  if (source === "クリーマ") {
+    // 取引ナビのページは空行が多いので空行区切りは使えない。
+    // ページ上部の「作品が購入されました」を1取引の始まりとして区切る（2ページ分まとめて貼った場合）。
+    const stepPattern = /^[*・\s]*作品が購入されました\s*$/gm;
+    const starts = [];
+    let match;
+    while ((match = stepPattern.exec(text)) !== null) starts.push(match.index);
+    if (starts.length > 1) {
+      return starts.map((start, index) => text.slice(index === 0 ? 0 : start, starts[index + 1] || text.length).trim()).filter(Boolean);
+    }
+    return [text.trim()].filter(Boolean);
+  }
   return text
     .split(/\n\s*\n+/)
     .map((block) => block.trim())
@@ -538,7 +550,188 @@ function parseAmazonPastedBlock(lines) {
   };
 }
 
+// クリーマの取引ナビ（https://www.creema.jp/tradenavi/…）をコピーした文字列を読む。
+// クリーマ 桜禅彫刻・クリーマ婚姻届の2アカウント共通（2026-12-14）。
+const CREEMA_CREATOR_ACCOUNTS = {
+  "11118778": "クリーマ 桜禅彫刻",
+};
+
+function parseCreemaPastedBlock(block) {
+  const rawLines = block.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const cleaned = rawLines
+    .map((line) => line.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\[([^\]]*)\]\([^)]+\)/g, "$1").replace(/^[*・]\s*/, "").trim())
+    .filter(Boolean);
+  const findIndex = (pattern, from = 0) => {
+    for (let i = from; i < cleaned.length; i += 1) if (pattern.test(cleaned[i])) return i;
+    return -1;
+  };
+  const isDate = (line) => /^\d{4}\/\d{1,2}\/\d{1,2}/.test(line || "");
+  const stepDate = (label) => {
+    const i = findIndex(new RegExp("^" + label));
+    return i >= 0 && isDate(cleaned[i + 1]) ? cleaned[i + 1] : "";
+  };
+  const toJaDate = (value) => {
+    const m = String(value || "").match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s+(\d{1,2}:\d{2}))?/);
+    return m ? `${m[1]}年${Number(m[2])}月${Number(m[3])}日${m[4] ? " " + m[4] : ""}` : "";
+  };
+
+  // 取引ID＝取引ナビURLの英数字（納品書・キャンセルのリンクに入っている）
+  const orderId = (block.match(/creema\.jp\/tradenavi\/([A-Za-z0-9]+)/) || [])[1] || "";
+  const creatorId = (block.match(/creema\.jp\/creator\/(\d+)/) || [])[1] || "";
+
+  const purchasedAt = stepDate("作品が購入されました");
+  let status = "";
+  if (stepDate("取引が完了しました")) status = "取引完了";
+  else if (stepDate("受取連絡をお待ち下さい")) status = "発送済み";
+  else if (stepDate("発送を行ってください") || /作品の発送を行ってください/.test(block)) status = "未発送";
+  else if (purchasedAt) status = "支払い待ち";
+
+  // 作品：作品ページへのリンク行ごとに、オプション → 数量 → 価格 → ラッピング → 備考 の順で並ぶ
+  const itemLinkPattern = /^[*・]?\s*\[([^\]]+)\]\(https?:\/\/www\.creema\.jp\/item\/\d+[^)]*\)/;
+  const itemRawIndexes = [];
+  rawLines.forEach((line, i) => { if (itemLinkPattern.test(line)) itemRawIndexes.push(i); });
+  const stopPattern = /^(配送方法\s*[:：]|作品合計|購入者・届け先情報)/;
+  const items = itemRawIndexes.map((rawIndex, n) => {
+    const name = rawLines[rawIndex].match(itemLinkPattern)[1].trim();
+    const end = n + 1 < itemRawIndexes.length ? itemRawIndexes[n + 1] : rawLines.length;
+    const after = [];
+    for (let i = rawIndex + 1; i < end; i += 1) {
+      const line = rawLines[i].replace(/\[([^\]]*)\]\([^)]+\)/g, "$1").trim();
+      if (stopPattern.test(line)) break;
+      after.push(line);
+    }
+    const qtyIndex = after.findIndex((line) => /^\d+$/.test(line));
+    const options = (qtyIndex >= 0 ? after.slice(0, qtyIndex) : after)
+      .filter((line) => /[:：]/.test(line))
+      .map((line) => line.replace(/\s*[（(]\s*[+＋]\s*[¥￥][\d,]+\s*[)）]\s*$/, "").trim())
+      .filter((line) => !/[:：]\s*なし$/.test(line));
+    let quantity = qtyIndex >= 0 ? after[qtyIndex] : "1";
+    let price = "";
+    let remark = "";
+    if (qtyIndex >= 0) {
+      const priceLine = after[qtyIndex + 1] || "";
+      if (/^[¥￥][\d,]+$/.test(priceLine)) price = priceLine.replace(/[¥￥,]/g, "");
+      // 価格の次の行はラッピング（なし／あり）、その後ろが購入者の備考
+      remark = after.slice(qtyIndex + 3).join(" ").trim();
+    }
+    return { name, options, quantity, price, remark };
+  });
+
+  // 金額：「作品合計／送料・ラッピング／合計金額／ご注文金額」の見出しの後に同じ順で金額が並ぶ
+  let total = "";
+  const sumIndex = findIndex(/^作品合計$/);
+  if (sumIndex >= 0) {
+    const labels = [];
+    let i = sumIndex;
+    while (i < cleaned.length && !/^[¥￥][\d,]+$/.test(cleaned[i])) { labels.push(cleaned[i]); i += 1; }
+    const values = [];
+    while (i < cleaned.length && /^[¥￥][\d,]+$/.test(cleaned[i])) { values.push(cleaned[i]); i += 1; }
+    const at = labels.indexOf("合計金額");
+    total = (at >= 0 && values[at]) ? values[at].replace(/[¥￥,]/g, "") : "";
+  }
+  if (!total && items.length) {
+    const sum = items.reduce((acc, item) => acc + (Number(item.price) || 0) * (Number(item.quantity) || 1), 0);
+    total = sum ? String(sum) : "";
+  }
+
+  const shippingLine = cleaned.find((line) => /^配送方法\s*[:：]/.test(line)) || "";
+  const shippingMethod = shippingLine.replace(/^配送方法\s*[:：]\s*/, "").replace(/\s*[／/]\s*[¥￥][\d,]+.*$/, "").trim();
+
+  const nicknameLine = cleaned.find((line) => /^ニックネーム\s*[:：]/.test(line)) || "";
+  const accountName = nicknameLine.replace(/^ニックネーム\s*[:：]\s*/, "").trim();
+
+  // 届け先：匿名配送ならメルカリと同じ書き方（氏名=匿名配送、郵便番号・住所=-）
+  let buyerName = "";
+  let postalCode = "";
+  let address = "";
+  let phone = "";
+  if (/匿名配送のため/.test(block)) {
+    buyerName = "匿名配送";
+    postalCode = "-";
+    address = "-";
+  } else {
+    const startIndex = findIndex(/^届け先$/);
+    const endIndex = startIndex >= 0 ? findIndex(/^(メッセージを送る|取引キャンセルについて)/, startIndex + 1) : -1;
+    const area = startIndex >= 0 ? cleaned.slice(startIndex + 1, endIndex >= 0 ? endIndex : cleaned.length) : [];
+    const rest = [];
+    area.forEach((line) => {
+      const postal = line.match(/〒?\s*(\d{3})-?(\d{4})(?!\d)/);
+      const tel = line.match(/(0\d{1,4}-?\d{1,4}-?\d{3,4})/);
+      if (!postalCode && postal && line.replace(postal[0], "").replace(/^郵便番号\s*[:：]?\s*/, "").trim().length < 2) {
+        postalCode = `${postal[1]}-${postal[2]}`;
+      } else if (!phone && tel && /^(電話|TEL|tel|0\d)/.test(line)) {
+        phone = tel[1];
+      } else {
+        rest.push(line.replace(/^(氏名|お名前|住所)\s*[:：]\s*/, ""));
+      }
+    });
+    const nameIndex = rest.findIndex((line) => /様$/.test(line));
+    if (nameIndex >= 0) {
+      buyerName = rest[nameIndex].replace(/\s*様$/, "").trim();
+      rest.splice(nameIndex, 1);
+    } else if (rest.length > 1) {
+      buyerName = rest.shift();
+    }
+    address = rest.join(" ");
+  }
+
+  const note = items
+    .map((item) => [
+      items.length > 1 ? item.name : "",
+      item.options.join(" / "),
+      item.remark ? "備考: " + item.remark : "",
+    ].filter(Boolean).join(" / "))
+    .filter(Boolean)
+    .join(" ｜ ");
+
+  return {
+    orderId,
+    creatorId,
+    orderedAt: toJaDate(purchasedAt),
+    status,
+    buyerName,
+    postalCode,
+    address,
+    phone,
+    itemName: items.map((item) => item.name).join(" / "),
+    quantity: items.length === 1 ? items[0].quantity
+      : String(items.reduce((acc, item) => acc + (Number(item.quantity) || 1), 0) || 1),
+    shippingMethod,
+    price: total ? "¥" + Number(total).toLocaleString("ja-JP") : "",
+    accountName,
+    note,
+  };
+}
+
+function creemaBlockToOrder(block, index) {
+  const creema = parseCreemaPastedBlock(block);
+  const order = {
+    id: crypto.randomUUID(),
+    source: "クリーマ",
+    sellerAccount: sellerAccountSelect.value || CREEMA_CREATOR_ACCOUNTS[creema.creatorId] || "",
+    orderId: creema.orderId || `クリーマ-${Date.now()}-${index + 1}`,
+    orderedAt: creema.orderedAt,
+    status: creema.status || "未発送",
+    buyerName: creema.buyerName,
+    postalCode: creema.postalCode,
+    address: creema.address,
+    phone: creema.phone,
+    itemName: creema.itemName,
+    sku: "",
+    quantity: normalizeQuantityText(creema.quantity || "1"),
+    shippingMethod: creema.shippingMethod,
+    price: creema.price,
+    profit: "",
+    accountName: creema.accountName,
+    syncedAt: "",
+    note: creema.note,
+  };
+  order.shipTarget = isShipTarget(order.status);
+  return order;
+}
+
 function pastedBlockToOrder(block, index) {
+  if (pasteSource.value === "クリーマ") return creemaBlockToOrder(block, index);
   const lines = block.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const get = (...labels) => {
     const normalizedLabels = labels.map(normalize);
